@@ -1,0 +1,204 @@
+//@version=6
+strategy("BTCUSDT 무기한 15분 돌파", overlay = true,
+     initial_capital = 10000, currency = currency.NONE, pyramiding = 0,
+     margin_long = 5, margin_short = 5,
+     commission_type = strategy.commission.percent, commission_value = 0.05,
+     slippage = 1, process_orders_on_close = false, calc_on_order_fills = false,
+     calc_on_every_tick = false, use_bar_magnifier = false, max_boxes_count = 100)
+
+string direction = input.string("롱+숏", "진입 방향", options = ["롱+숏", "롱만", "숏만"], group = "진입")
+string filters = input.string("돌파·이탈만", "필터 모드",
+     options = ["돌파·이탈만", "+EMA", "+EMA와 거래량"], group = "진입")
+int breakoutLen = input.int(20, "돌파·이탈 기간", minval = 1, group = "진입")
+int emaLen = input.int(50, "EMA 기간", minval = 1, group = "진입")
+int volumeLen = input.int(20, "거래량 평균 기간", minval = 1, group = "진입")
+float volumeMultiple = input.float(1.5, "거래량 배수", minval = 0.1, step = 0.1, group = "진입")
+bool shortTrendFilter = input.bool(false, "숏 1시간봉 EMA 50 필터", group = "진입")
+string schedule = input.string("24시간 진입", "진입 시간 제한",
+     options = ["24시간 진입", "지정 시간대만 진입"], group = "진입 시간")
+string vancouverSession = input.session("0930-1600", "America/Vancouver (매일)", group = "진입 시간")
+
+float marginPct = input.float(25.0, "초기 자본 중 거래당 증거금 (%)",
+     minval = 0.1, maxval = 100.0, step = 0.1, group = "수량 및 청산")
+int atrLen = input.int(14, "ATR 기간", minval = 1, group = "수량 및 청산")
+float stopMultiple = input.float(1.0, "손절 ATR 배수", minval = 0.1, step = 0.1, group = "수량 및 청산")
+float targetMultiple = input.float(2.0, "익절 ATR 배수", minval = 0.1, step = 0.1, group = "수량 및 청산")
+
+string sample = input.string("평가", "실행할 기간", options = ["규칙 설정", "평가"], group = "테스트 기간")
+int designStart = input.time(timestamp("16 Nov 2026 00:00 +0000"), "규칙 설정 시작", group = "테스트 기간")
+int designEnd = input.time(timestamp("23 Nov 2026 00:00 +0000"), "규칙 설정 종료", group = "테스트 기간")
+int evalStart = input.time(timestamp("23 Nov 2026 00:00 +0000"), "평가 시작", group = "테스트 기간")
+int evalEnd = input.time(timestamp("30 Nov 2026 00:00 +0000"), "평가 종료", group = "테스트 기간")
+
+const string TZ = "America/Vancouver"
+const int BAR_MS = 15 * 60 * 1000
+int windowStart = sample == "평가" ? evalStart : designStart
+int windowEnd = sample == "평가" ? evalEnd : designEnd
+var int firstBarTime = time
+
+if barstate.isfirst
+    if ticker.standard(syminfo.tickerid) != "BINANCE:BTCUSDT.P" or not chart.is_standard or
+         not timeframe.isminutes or timeframe.multiplier != 15
+        runtime.error("BINANCE:BTCUSDT.P의 일반 15분봉 캔들 차트를 사용하세요.")
+    if designStart >= designEnd or designEnd > evalStart or evalStart >= evalEnd
+        runtime.error("규칙 설정 시작 < 규칙 설정 종료 ≤ 평가 시작 < 평가 종료 순서로 지정하세요.")
+    if designStart % BAR_MS != 0 or designEnd % BAR_MS != 0 or
+         evalStart % BAR_MS != 0 or evalEnd % BAR_MS != 0
+        runtime.error("테스트 시작과 종료는 모두 15분 간격의 봉 경계로 지정하세요.")
+
+bool useEMA = filters != "돌파·이탈만"
+bool useVolume = filters == "+EMA와 거래량"
+float upper = ta.highest(high[1], breakoutLen)
+float lower = ta.lowest(low[1], breakoutLen)
+float emaValue = ta.ema(close, emaLen)
+float priorVolume = ta.sma(volume[1], volumeLen)
+float atrValue = ta.atr(atrLen)
+// 직전 확정 1시간봉의 값만 사용한다.
+[hourClose, hourEMA] = request.security(syminfo.tickerid, "60",
+     [close[1], ta.ema(close, 50)[1]], lookahead = barmerge.lookahead_on)
+bool shortTrendOK = not shortTrendFilter or (bar_index + 1 >= 201 and hourClose < hourEMA)
+int warmupBars = math.max(breakoutLen + 1, atrLen, useEMA ? emaLen : 1, useVolume ? volumeLen + 1 : 1)
+int reportWarmupBars = shortTrendFilter and direction != "롱만" ? math.max(warmupBars, 201) : warmupBars
+bool enoughHistory = firstBarTime <= windowStart - reportWarmupBars * BAR_MS
+
+// 24/7 15분 시장에서 현재 봉의 종료 시각은 다음 봉의 예정 시가 시각이다.
+// 지정 시간은 시작 포함, 종료 제외이며 자정을 넘기는 구간도 지원한다.
+sessionMinute(string sessionText, int offset) =>
+    int(str.tonumber(str.substring(sessionText, offset, offset + 2))) * 60 +
+     int(str.tonumber(str.substring(sessionText, offset + 2, offset + 4)))
+
+var int sessionStart = sessionMinute(vancouverSession, 0)
+var int sessionEnd = sessionMinute(vancouverSession, 5)
+int nextOpen = time_close
+int nextLocalMinute = hour(nextOpen, TZ) * 60 + minute(nextOpen, TZ)
+bool inSession = sessionStart == sessionEnd or
+     (sessionStart < sessionEnd ? nextLocalMinute >= sessionStart and nextLocalMinute < sessionEnd :
+     nextLocalMinute >= sessionStart or nextLocalMinute < sessionEnd)
+bool sessionOK = schedule == "24시간 진입" or inSession
+bool windowOK = nextOpen >= windowStart and nextOpen < windowEnd
+bool volumeOK = not useVolume or (not na(priorVolume) and volume >= priorVolume * volumeMultiple)
+
+// 다음 시가를 알 수 없으므로 신호 종가로 수량을 산정하고 최소 계약 단위로 내림한다.
+float notional = strategy.convert_to_symbol(strategy.initial_capital * marginPct / 100.0 * 20.0)
+float minQty = syminfo.mincontract
+float qty = math.floor(notional / (close * syminfo.pointvalue) / minQty) * minQty
+bool canEnter = barstate.isconfirmed and strategy.position_size == 0 and
+     bar_index + 1 >= warmupBars and atrValue > 0 and windowOK and sessionOK and volumeOK and qty >= minQty
+bool longSignal = canEnter and direction != "숏만" and close > upper and (not useEMA or close > emaValue)
+bool shortSignal = canEnter and direction != "롱만" and close < lower and (not useEMA or close < emaValue) and shortTrendOK
+
+// 지난 신호에서 저장한 거리로 현재 포지션 또는 이번 봉에서 닫힌 포지션을 표시한다.
+var int stopTicks = na
+var int targetTicks = na
+int lastClosed = strategy.closedtrades - 1
+int newClosed = strategy.closedtrades - nz(strategy.closedtrades[1], 0)
+bool hasOpen = strategy.opentrades > 0
+bool hadTrade = hasOpen or newClosed > 0
+int entryBar = hasOpen ? strategy.opentrades.entry_bar_index(0) :
+     newClosed > 0 ? strategy.closedtrades.entry_bar_index(lastClosed) : na
+string entryID = hasOpen ? strategy.opentrades.entry_id(0) :
+     newClosed > 0 ? strategy.closedtrades.entry_id(lastClosed) : ""
+float entryPrice = hasOpen ? strategy.position_avg_price :
+     newClosed > 0 ? strategy.closedtrades.entry_price(lastClosed) : na
+int side = entryID == "L" ? 1 : -1
+float stopPrice = hadTrade ? entryPrice - side * stopTicks * syminfo.mintick : na
+float targetPrice = hadTrade ? entryPrice + side * targetTicks * syminfo.mintick : na
+
+if longSignal or shortSignal
+    stopTicks := math.max(1, int(math.round(atrValue * stopMultiple / syminfo.mintick)))
+    targetTicks := math.max(1, int(math.round(atrValue * targetMultiple / syminfo.mintick)))
+    // 상대 틱 주문을 진입 주문과 같이 제출한다. 에뮬레이터가 실제 진입가에 적용한다.
+    if longSignal
+        strategy.entry("L", strategy.long, qty = qty)
+        strategy.exit("L-bracket", from_entry = "L", loss = stopTicks, profit = targetTicks,
+             comment_loss = "L SL", comment_profit = "L TP")
+    else
+        strategy.entry("S", strategy.short, qty = qty)
+        strategy.exit("S-bracket", from_entry = "S", loss = stopTicks, profit = targetTicks,
+             comment_loss = "S SL", comment_profit = "S TP")
+
+bool showContext = input.bool(false, "EMA·돌파 기준선 표시", group = "차트 표시", display = display.none)
+bool showReport = input.bool(false, "평가 통계 표시", group = "차트 표시", display = display.none)
+
+plot(showContext ? emaValue : na, "EMA", color = color.orange, display = display.pane)
+plot(showContext ? upper : na, "직전 최고가", color = color.new(color.teal, 25), display = display.pane)
+plot(showContext ? lower : na, "직전 최저가", color = color.new(color.purple, 25), display = display.pane)
+
+const color TARGET_COLOR = #22B188
+const color STOP_COLOR = #DB5967
+var box targetZone = na
+var box stopZone = na
+var int zoneEntryBar = na
+
+if hadTrade and not na(stopPrice) and not na(targetPrice)
+    int endBar = hasOpen ? bar_index : strategy.closedtrades.exit_bar_index(lastClosed)
+    // 진입과 청산이 같은 봉이어도 한 봉 너비를 표시한다.
+    int rightBar = math.max(entryBar + 1, endBar)
+    if na(zoneEntryBar) or zoneEntryBar != entryBar
+        targetZone := box.new(entryBar, math.max(entryPrice, targetPrice), rightBar, math.min(entryPrice, targetPrice),
+             border_color = color.new(TARGET_COLOR, 67), bgcolor = color.new(TARGET_COLOR, 84), force_overlay = true)
+        stopZone := box.new(entryBar, math.max(entryPrice, stopPrice), rightBar, math.min(entryPrice, stopPrice),
+             border_color = color.new(STOP_COLOR, 67), bgcolor = color.new(STOP_COLOR, 84), force_overlay = true)
+        zoneEntryBar := entryBar
+    else
+        box.set_right(targetZone, rightBar)
+        box.set_right(stopZone, rightBar)
+
+// 선택한 기간의 마지막 확정 봉에서 통계가 멈춘다. 보호 주문은 그대로 둔다.
+var int markedThrough = na
+var float net = na
+var float openPnL = na
+var float drawdown = na
+var float longNet = 0.0
+var int longCount = 0
+var int shortCount = 0
+var int marginCalls = 0
+var float sumMinutes = 0.0
+var float maxMinutes = 0.0
+
+if barstate.isconfirmed and time >= windowStart and time_close <= windowEnd
+    markedThrough := time_close
+    net := strategy.netprofit
+    openPnL := strategy.openprofit
+    drawdown := strategy.max_drawdown
+    if newClosed > 0
+        // 한 봉에서 청산된 수량은 모두 같은 진입의 일부다.
+        if strategy.closedtrades.entry_id(lastClosed) == "L"
+            longNet += strategy.netprofit - nz(strategy.netprofit[1], 0.0)
+        for trade = strategy.closedtrades - newClosed to lastClosed
+            bool closedLong = strategy.closedtrades.entry_id(trade) == "L"
+            longCount += closedLong ? 1 : 0
+            shortCount += closedLong ? 0 : 1
+            string exitID = strategy.closedtrades.exit_id(trade)
+            if na(exitID) or (exitID != "L-bracket" and exitID != "S-bracket")
+                marginCalls += 1
+            float heldMinutes = (strategy.closedtrades.exit_time(trade) -
+                 strategy.closedtrades.entry_time(trade)) / 60000.0
+            sumMinutes += heldMinutes
+            maxMinutes := math.max(maxMinutes, heldMinutes)
+
+metric(float value) =>
+    na(value) ? "—" : str.tostring(value, "0.00")
+
+reportRow(table grid, int row, string key, string value) =>
+    table.cell(grid, 0, row, key, text_color = color.white, bgcolor = color.rgb(30, 41, 59), text_size = size.small)
+    table.cell(grid, 1, row, value, text_color = color.white, bgcolor = color.rgb(15, 23, 42), text_size = size.small)
+
+if showReport and barstate.islast
+    var table report = table.new(position.top_right, 2, 12)
+    int count = longCount + shortCount
+    string unit = strategy.account_currency
+    string status = not enoughHistory ? "시작 전 이력 부족" : na(markedThrough) ? "기간 데이터 없음" :
+         markedThrough == windowEnd ? "종료 수치 확정" : time >= windowEnd ? "종료 봉 데이터 없음" : "진행 중"
+    reportRow(report, 0, sample + " · " + filters, status)
+    reportRow(report, 1, "마지막 집계 (UTC)", na(markedThrough) ? "—" : str.format_time(markedThrough, "yyyy-MM-dd HH:mm", "UTC"))
+    reportRow(report, 2, "전체 실현 순손익", metric(net) + " " + unit)
+    reportRow(report, 3, "거래당 평균 손익", metric(count > 0 ? net / count : na) + " " + unit)
+    reportRow(report, 4, "최대 낙폭 (장중)", metric(drawdown) + " " + unit)
+    reportRow(report, 5, "청산 거래 수", str.tostring(count))
+    reportRow(report, 6, "롱 순손익 / 거래 수", metric(na(net) ? na : longNet) + " " + unit + " / " + str.tostring(longCount))
+    reportRow(report, 7, "숏 순손익 / 거래 수", metric(net - longNet) + " " + unit + " / " + str.tostring(shortCount))
+    reportRow(report, 8, "평균 / 최장 보유 (분)", metric(count > 0 ? sumMinutes / count : na) + " / " + metric(count > 0 ? maxMinutes : na))
+    reportRow(report, 9, "Margin Call 청산 수", str.tostring(marginCalls))
+    reportRow(report, 10, "집계 시점 미실현 손익", metric(openPnL) + " " + unit)
+    reportRow(report, 11, "펀딩비", "펀딩비 미반영")
